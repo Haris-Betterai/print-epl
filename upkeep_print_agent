@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""
+Upkeep Raw Thermal Print Agent
+==============================
+
+A tiny bridge that runs on each shipping workstation and hands FedEx's raw EPL2
+or ZPL II buffer straight to compatible thermal-printer firmware.
+
+WHY THIS EXISTS
+---------------
+A browser cannot write raw bytes to a printer. Anything sent through the
+browser's print dialog is rasterized into a bitmap first, which is exactly what
+FedEx rejected our certification for: rendered barcodes are mathematically
+distorted and their sorting hubs cannot scan them.
+
+This agent closes that gap. The portal POSTs the untouched command buffer to
+127.0.0.1, and the agent writes those exact bytes to the printer using the
+operating system's RAW spooling path. No image conversion happens anywhere.
+
+USAGE
+-----
+    python3 upkeep_print_agent.py                       # default printer
+    python3 upkeep_print_agent.py --printer "ZDesigner ZD420"
+    python3 upkeep_print_agent.py --tcp 192.168.1.50    # network printer
+    python3 upkeep_print_agent.py --list                # show printer names
+
+Windows raw printing works best with pywin32 installed:
+
+    pip install pywin32
+
+Without it the agent falls back to copying bytes to a shared printer UNC path.
+
+ENDPOINTS
+---------
+    GET  /status  -> agent version, platform, resolved printer, printer list
+    POST /print   -> request body is the raw EPL2/ZPL II buffer; sent verbatim
+
+Reference: docs/code/shipping/FEDEX_RAW_THERMAL_PRINTING.md
+"""
+
+import argparse
+import json
+import os
+import platform
+import socket
+import subprocess
+import sys
+import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+AGENT_VERSION = "1.1.0"
+DEFAULT_PORT = 9110  # not 9100 -- that belongs to the printer itself
+DEFAULT_TCP_PRINTER_PORT = 9100
+MAX_LABEL_BYTES = 2 * 1024 * 1024  # a 4x6 command buffer is usually a few KB
+
+FORMAT_EPL2 = "EPL2"
+FORMAT_ZPLII = "ZPLII"
+FORMAT_UNKNOWN = "UNKNOWN"
+
+IS_WINDOWS = platform.system() == "Windows"
+
+# Origins allowed to talk to the agent. Both production portal domains are
+# listed because they proxy to the same Django app -- operators reach the portal
+# through either one, and an origin missing from this list means the browser
+# blocks the print silently and the page falls back to downloading a file.
+# Add more with --allow-origin.
+DEFAULT_ALLOWED_ORIGINS = [
+    "https://portal.upkeepshoes.com",
+    "https://upkeep.thebetterai.com",
+    "https://staging.upkeep.thebetterai.com",
+    "https://staging-new.upkeep.thebetterai.com",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+
+
+# ---------------------------------------------------------------------------
+# Printer discovery
+# ---------------------------------------------------------------------------
+
+def list_printers():
+    """Return the printer names this machine knows about."""
+    if IS_WINDOWS:
+        try:
+            import win32print
+            flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+            return [p[2] for p in win32print.EnumPrinters(flags)]
+        except ImportError:
+            # Fall back to WMIC, which exists on Windows installs without pywin32.
+            try:
+                out = subprocess.run(
+                    ["wmic", "printer", "get", "name"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                lines = [ln.strip() for ln in out.stdout.splitlines()[1:]]
+                return [ln for ln in lines if ln]
+            except Exception:
+                return []
+    try:
+        out = subprocess.run(["lpstat", "-a"], capture_output=True, text=True, timeout=10)
+        return [ln.split()[0] for ln in out.stdout.splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+def default_printer():
+    """Return the OS default printer name, or None."""
+    if IS_WINDOWS:
+        try:
+            import win32print
+            return win32print.GetDefaultPrinter()
+        except Exception:
+            return None
+    try:
+        out = subprocess.run(["lpstat", "-d"], capture_output=True, text=True, timeout=10)
+        # Output looks like: "system default destination: ZebraZP450"
+        if ":" in out.stdout:
+            return out.stdout.split(":", 1)[1].strip() or None
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Raw send paths -- each one writes the command bytes through untouched
+# ---------------------------------------------------------------------------
+
+def send_via_tcp(data: bytes, host: str, port: int = DEFAULT_TCP_PRINTER_PORT):
+    """
+    Stream printer commands to a network printer's raw port (port 9100).
+
+    The printer's firmware parses the buffer directly off the socket. This is
+    the purest raw path available -- no spooler, no driver, no conversion.
+    """
+    with socket.create_connection((host, port), timeout=15) as sock:
+        sock.sendall(data)
+    return f"tcp://{host}:{port}"
+
+
+def send_via_windows_raw(data: bytes, printer: str):
+    """
+    Spool printer commands on Windows using the RAW datatype.
+
+    RAW tells the Windows spooler to bypass the print processor and driver
+    rendering entirely, so the printer receives our exact bytes.
+    """
+    try:
+        import win32print
+    except ImportError:
+        return send_via_windows_share(data, printer)
+
+    handle = win32print.OpenPrinter(printer)
+    try:
+        # The third element of the doc tuple is the datatype: "RAW" is the
+        # whole point of this function.
+        win32print.StartDocPrinter(handle, 1, ("Upkeep FedEx Label", None, "RAW"))
+        try:
+            win32print.StartPagePrinter(handle)
+            win32print.WritePrinter(handle, data)
+            win32print.EndPagePrinter(handle)
+        finally:
+            win32print.EndDocPrinter(handle)
+    finally:
+        win32print.ClosePrinter(handle)
+    return f"win32print RAW -> {printer}"
+
+
+def send_via_windows_share(data: bytes, printer: str):
+    """
+    Fallback for Windows boxes without pywin32.
+
+    Copying a file to a shared printer's UNC path is a byte-for-byte transfer;
+    Windows does not interpret the payload. The printer must be shared, and
+    ``printer`` must be the share path (e.g. \\\\STATION1\\ZEBRA).
+    """
+    if not printer.startswith("\\\\"):
+        raise RuntimeError(
+            f"Cannot raw-print to '{printer}' without pywin32. "
+            "Either run 'pip install pywin32' or share the printer and pass its "
+            "UNC path, e.g. --printer \\\\STATION1\\ZEBRA"
+        )
+
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".raw")
+    try:
+        tmp.write(data)
+        tmp.close()
+        result = subprocess.run(
+            ["cmd", "/c", "copy", "/b", tmp.name, printer],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.strip() or "copy /b failed")
+    finally:
+        os.unlink(tmp.name)
+    return f"copy /b -> {printer}"
+
+
+def send_via_cups(data: bytes, printer: str = None):
+    """
+    Spool printer commands on macOS/Linux via CUPS with the raw option.
+
+    ``-o raw`` makes CUPS skip every filter, so the bytes land on the printer
+    exactly as FedEx produced them.
+    """
+    cmd = ["lp", "-o", "raw"]
+    if printer:
+        cmd += ["-d", printer]
+    result = subprocess.run(cmd, input=data, capture_output=True, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode(errors="replace").strip() or "lp failed")
+    return f"lp -o raw -> {printer or 'default'}"
+
+
+def send_raw_label(data: bytes, config):
+    """Route the buffer to whichever transport this workstation is set up for."""
+    if config.tcp:
+        return send_via_tcp(data, config.tcp, config.tcp_port)
+    printer = config.printer or default_printer()
+    if IS_WINDOWS:
+        if not printer:
+            raise RuntimeError("No printer configured and no Windows default printer set.")
+        return send_via_windows_raw(data, printer)
+    return send_via_cups(data, printer)
+
+
+def detect_label_format(data: bytes) -> str:
+    """Recognize FedEx EPL2/ZPL II without decoding or modifying the payload."""
+    if not isinstance(data, bytes):
+        return FORMAT_UNKNOWN
+
+    prefix = data[:2048]
+    if b"^XA" in prefix or b"~XA" in prefix:
+        return FORMAT_ZPLII
+
+    lines = [line.strip() for line in data.splitlines() if line.strip()]
+    has_epl_start = any(line == b"N" for line in lines[:32])
+    has_epl_print = any(
+        line.startswith(b"P") and line[1:].strip().isdigit()
+        for line in lines[-32:]
+    )
+    if has_epl_start and has_epl_print:
+        return FORMAT_EPL2
+    return FORMAT_UNKNOWN
+
+
+# Backward-compatible import for workstation scripts using the old function.
+send_raw_zpl = send_raw_label
+
+
+# ---------------------------------------------------------------------------
+# HTTP surface
+# ---------------------------------------------------------------------------
+
+class PrintAgentHandler(BaseHTTPRequestHandler):
+    server_version = f"UpkeepPrintAgent/{AGENT_VERSION}"
+    config = None  # injected by main()
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write(f"[agent] {self.address_string()} {fmt % args}\n")
+
+    # -- CORS ---------------------------------------------------------------
+
+    def _cors_headers(self):
+        origin = self.headers.get("Origin", "")
+        allowed = self.config.allowed_origins
+        if "*" in allowed:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        elif origin in allowed:
+            self.send_header("Access-Control-Allow-Origin", origin)
+        elif origin:
+            # Say so loudly. Without the header the browser blocks the request
+            # and the page quietly downloads a file instead of printing, which
+            # is painful to diagnose from the portal side.
+            self.log_message(
+                "REFUSED origin %s -- not in the allow list. "
+                "Restart the agent with: --allow-origin %s", origin, origin,
+            )
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-Label-Tracking, X-Label-Format",
+        )
+        # Chrome's Private Network Access check: an HTTPS page reaching into
+        # localhost is refused unless the preflight is answered with this.
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Max-Age", "86400")
+
+    def _respond(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors_headers()
+        self.end_headers()
+
+    # -- Routes -------------------------------------------------------------
+
+    def do_GET(self):
+        if self.path.split("?")[0] not in ("/status", "/"):
+            self._respond(404, {"ok": False, "error": "Not found"})
+            return
+        self._respond(200, {
+            "ok": True,
+            "agent": "upkeep-print-agent",
+            "version": AGENT_VERSION,
+            "platform": platform.system(),
+            "transport": "tcp" if self.config.tcp else ("windows-raw" if IS_WINDOWS else "cups-raw"),
+            "printer": self.config.tcp or self.config.printer or default_printer(),
+            "printers": list_printers(),
+        })
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/print":
+            self._respond(404, {"ok": False, "error": "Not found"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+
+        if length <= 0:
+            self._respond(400, {"ok": False, "error": "Empty request body -- no label to print."})
+            return
+        if length > MAX_LABEL_BYTES:
+            self._respond(413, {"ok": False, "error": "Label payload too large."})
+            return
+
+        # Read the body as bytes and never decode it. Any round trip through a
+        # string risks re-encoding a byte and corrupting the buffer.
+        data = self.rfile.read(length)
+
+        label_format = detect_label_format(data)
+        if label_format == FORMAT_UNKNOWN:
+            self._respond(400, {
+                "ok": False,
+                "error": "Payload is not a recognized EPL2 or ZPL II command buffer.",
+            })
+            return
+
+        declared_format = self.headers.get("X-Label-Format", "").strip().upper()
+        if declared_format and declared_format != label_format:
+            self._respond(400, {
+                "ok": False,
+                "error": (
+                    f"Declared label format {declared_format} does not match "
+                    f"the {label_format} command buffer."
+                ),
+            })
+            return
+
+        try:
+            transport = send_raw_label(data, self.config)
+        except Exception as exc:
+            self.log_message("print failed: %s", exc)
+            self._respond(500, {"ok": False, "error": str(exc)})
+            return
+
+        tracking = self.headers.get("X-Label-Tracking", "")
+        self.log_message("printed %d raw %s bytes via %s %s", len(data), label_format, transport,
+                         f"(tracking {tracking})" if tracking else "")
+        self._respond(200, {
+            "ok": True,
+            "bytes": len(data),
+            "label_format": label_format,
+            "transport": transport,
+            "tracking": tracking,
+        })
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Send raw FedEx EPL2/ZPL II labels straight to a compatible printer.",
+    )
+    parser.add_argument("--printer", help="Printer name (defaults to the OS default printer)")
+    parser.add_argument("--tcp", help="Network printer IP/hostname; uses raw port 9100")
+    parser.add_argument("--tcp-port", type=int, default=DEFAULT_TCP_PRINTER_PORT,
+                        help=f"Raw port on the network printer (default {DEFAULT_TCP_PRINTER_PORT})")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT,
+                        help=f"Local port for this agent (default {DEFAULT_PORT})")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Bind address (default 127.0.0.1 -- loopback only)")
+    parser.add_argument("--allow-origin", action="append", dest="allowed_origins",
+                        help="Extra allowed browser origin (repeatable)")
+    parser.add_argument("--list", action="store_true", help="List printers and exit")
+    parser.add_argument("--test", action="store_true",
+                        help="Print a raw self-test label and exit")
+    parser.add_argument("--test-format", choices=("epl2", "zplii"), default="epl2",
+                        help="Command language for --test (default epl2 for LP2844)")
+    config = parser.parse_args()
+
+    config.allowed_origins = DEFAULT_ALLOWED_ORIGINS + (config.allowed_origins or [])
+
+    if config.list:
+        print(f"Default printer: {default_printer() or '(none)'}")
+        print("Available printers:")
+        for name in list_printers():
+            print(f"  - {name}")
+        return 0
+
+    if config.test:
+        if config.test_format == "epl2":
+            label = (
+                b"N\nq812\nQ1218,24\n"
+                b'A50,50,0,4,1,1,N,"Upkeep raw EPL2 test"\n'
+                b'B50,120,0,1,3,6,100,B,"1234567890"\nP1\n'
+            )
+        else:
+            label = (
+                b"^XA"
+                b"^FO50,50^A0N,40,40^FDUpkeep raw ZPL II test^FS"
+                b"^FO50,120^BY3^BCN,100,Y,N,N^FD1234567890^FS"
+                b"^XZ"
+            )
+        try:
+            transport = send_raw_label(label, config)
+        except Exception as exc:
+            print(f"Test print FAILED: {exc}", file=sys.stderr)
+            return 1
+        print(f"Test label sent via {transport}")
+        return 0
+
+    PrintAgentHandler.config = config
+    httpd = ThreadingHTTPServer((config.host, config.port), PrintAgentHandler)
+
+    target = config.tcp or config.printer or default_printer() or "(no printer resolved)"
+    print(f"Upkeep Print Agent {AGENT_VERSION}")
+    print(f"  listening on http://{config.host}:{config.port}")
+    print(f"  printing to  {target}")
+    print(f"  transport    {'tcp/9100' if config.tcp else ('windows RAW' if IS_WINDOWS else 'cups raw')}")
+    print("  Ctrl+C to stop.")
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping agent.")
+        httpd.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
